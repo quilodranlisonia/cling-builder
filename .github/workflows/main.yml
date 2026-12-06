@@ -1,0 +1,580 @@
+# GitHub Actions workflow to cross-compile and release the Android ARM64 (arm64-v8a)
+# Cling C++ interpreter addon against LLVM 23.1.6 and Android NDK r30.
+name: Build Android ARM64 Cling Addon (LLVM 23.1.6 / NDK r30)
+
+on:
+  workflow_dispatch:
+    inputs:
+      android_api:
+        description: Android minimum API level
+        required: true
+        default: '34'
+        type: choice
+        options: ['34', '35', '36', '37']
+      cling_ref:
+        description: Branch, tag, or commit of root-project/cling
+        required: true
+        default: '8067e88c8b24a1900248df3b29c1772cd6a6c9a8'
+        type: string
+
+# Required to create/update GitHub Releases and move the release tag.
+permissions:
+  contents: write
+
+# Serialize publishing per Android API. Do not cancel an active release while it is being updated.
+concurrency:
+  group: cling-addon-android-arm64-api-${{ inputs.android_api }}
+  cancel-in-progress: false
+
+jobs:
+  build-cling:
+    name: Build Cling Addon for LLVM 23.1.6 (API ${{ inputs.android_api }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    env:
+      LLVM_TAG: llvmorg-23.1.6
+      NDK_VERSION: 30.0.16248370
+      NDK_SHA1: 5107f898313790e449e87eee2183d9a20602dee9
+      NDK_URL: https://dl.google.com/android/repository/android-ndk-r30-linux.zip
+      ANDROID_API: ${{ inputs.android_api }}
+      CLING_REF: ${{ inputs.cling_ref }}
+      NDK_HOME: ${{ github.workspace }}/android-ndk-r30
+      NDK_HOST: linux-x86_64
+      BUILD_ROOT: ${{ github.workspace }}/build
+      ADDON_PREFIX: ${{ github.workspace }}/cling_addon_arm64
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      HOST_CCACHE_DIR: ${{ github.workspace }}/.ccache-host
+      CCACHE_MAXSIZE: 7G
+      HOST_CCACHE_MAXSIZE: 2G
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # LLVM/Clang linking can consume substantial memory and disk space.
+      - name: Free disk space and configure swap
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h
+
+          for dir in \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/share/boost \
+            /usr/local/share/powershell; do
+            if [[ -d "$dir" ]]; then
+              sudo rm -rf "$dir"
+            fi
+          done
+
+          sudo swapoff -a || true
+          sudo rm -f /swapfile
+          sudo fallocate -l 2G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=6144
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+
+          free -h
+          df -h
+
+      # Required packages are installed strictly: failure here must fail the workflow.
+      - name: Install required host build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APT_OPTS=(
+            -o Acquire::Retries=5
+            -o Acquire::http::Timeout=30
+            -o Acquire::https::Timeout=30
+          )
+
+          sudo apt-get "${APT_OPTS[@]}" update
+          sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
+            build-essential cmake ninja-build git wget unzip python3 \
+            pkg-config ca-certificates file binutils xz-utils \
+            zlib1g-dev libzstd-dev liblzma-dev curl
+
+      # Minisign is required to verify the ccache release archive. Its fallback is
+      # deliberately separate from the required compiler/build dependency install.
+      - name: Install minisign
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APT_OPTS=(
+            -o Acquire::Retries=5
+            -o Acquire::http::Timeout=30
+            -o Acquire::https::Timeout=30
+          )
+
+          if ! command -v minisign >/dev/null 2>&1; then
+            if ! sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends minisign; then
+              echo "minisign is unavailable through APT; installing the upstream Linux release binary." >&2
+              MINISIGN_VERSION="0.11"
+              MINISIGN_ARCHIVE="minisign-${MINISIGN_VERSION}-linux.tar.gz"
+              MINISIGN_URL="https://github.com/jedisct1/minisign/releases/download/${MINISIGN_VERSION}/${MINISIGN_ARCHIVE}"
+              MINISIGN_TMP="${RUNNER_TEMP}/minisign-fallback"
+              mkdir -p "${MINISIGN_TMP}"
+              curl --fail --location --silent --show-error \
+                --connect-timeout 15 --max-time 120 --retry 4 --retry-delay 3 --retry-connrefused \
+                "${MINISIGN_URL}" -o "${MINISIGN_TMP}/${MINISIGN_ARCHIVE}"
+              tar -xzf "${MINISIGN_TMP}/${MINISIGN_ARCHIVE}" -C "${MINISIGN_TMP}"
+              MINISIGN_BIN="$(find "${MINISIGN_TMP}" -type f -name minisign -perm /111 -print -quit)"
+              test -n "${MINISIGN_BIN}"
+              sudo install -m 0755 "${MINISIGN_BIN}" /usr/local/bin/minisign
+            fi
+          fi
+
+          command -v minisign
+          minisign -v || true
+
+      # LLD is an optional host-linker optimization. Its absence must not hide
+      # failures from the mandatory dependencies above.
+      - name: Try installing optional LLD
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if command -v ld.lld >/dev/null 2>&1; then
+            echo "LLD is already available: $(command -v ld.lld)"
+          else
+            APT_OPTS=(
+              -o Acquire::Retries=3
+              -o Acquire::http::Timeout=20
+              -o Acquire::https::Timeout=20
+            )
+            if sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends lld; then
+              echo "LLD package installed."
+            else
+              echo "Warning: optional LLD installation failed; the host build will use the default linker." >&2
+            fi
+          fi
+
+          if command -v ld.lld >/dev/null 2>&1; then
+            echo "HOST_LINKER=lld" >> "${GITHUB_ENV}"
+            ld.lld --version
+          else
+            echo "HOST_LINKER=default" >> "${GITHUB_ENV}"
+          fi
+
+      # Cache the signed archive, not the extracted executable, so its signature
+      # can be verified on every run, including cache hits.
+      - name: Cache ccache release archive
+        uses: actions/cache@v6
+        with:
+          path: .tools/ccache-archive-4.14.3
+          key: ${{ runner.os }}-ccache-archive-v1-4.14.3-x86_64-glibc
+
+      - name: Install and verify ccache 4.14.3
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          VERSION="4.14.3"
+          ARCHIVE="ccache-${VERSION}-linux-x86_64-glibc.tar.gz"
+          ARCHIVE_DIR="${GITHUB_WORKSPACE}/.tools/ccache-archive-${VERSION}"
+          ARCHIVE_PATH="${ARCHIVE_DIR}/${ARCHIVE}"
+          SIGNATURE_PATH="${ARCHIVE_PATH}.minisig"
+          BASE_URL="https://github.com/ccache/ccache/releases/download/v${VERSION}"
+          DOWNLOAD_DIR="${RUNNER_TEMP}/ccache-download"
+          INSTALL_DIR="${RUNNER_TEMP}/ccache-install"
+          CURL_OPTS=(
+            --fail --location --silent --show-error
+            --connect-timeout 15 --max-time 120
+            --retry 4 --retry-delay 3 --retry-connrefused
+          )
+
+          mkdir -p "${ARCHIVE_DIR}" "${DOWNLOAD_DIR}" "${INSTALL_DIR}"
+          if [[ ! -s "${ARCHIVE_PATH}" || ! -s "${SIGNATURE_PATH}" ]]; then
+            curl "${CURL_OPTS[@]}" "${BASE_URL}/${ARCHIVE}" -o "${ARCHIVE_PATH}"
+            curl "${CURL_OPTS[@]}" "${BASE_URL}/${ARCHIVE}.minisig" -o "${SIGNATURE_PATH}"
+          fi
+
+          # Verify on every run; a restored cache is never trusted without verification.
+          minisign \
+            -P "RWQX7yXbBedVfI4PNx6FLdFXu9GHUFsr28s4BVGxm4BeybtnX3P06saF" \
+            -Vm "${ARCHIVE_PATH}" -x "${SIGNATURE_PATH}"
+
+          tar -xzf "${ARCHIVE_PATH}" -C "${INSTALL_DIR}"
+          CCACHE_BIN="$(find "${INSTALL_DIR}" -type f -name ccache -perm /111 -print -quit)"
+          test -n "${CCACHE_BIN}"
+          "${CCACHE_BIN}" --version | grep -F "${VERSION}"
+          sudo install -m 0755 "${CCACHE_BIN}" /usr/local/bin/ccache
+          hash -r
+          command -v ccache
+          ccache --version
+
+      - name: Prepare ccache directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${CCACHE_DIR}" "${HOST_CCACHE_DIR}"
+
+      - name: Cache host ccache
+        uses: actions/cache@v6
+        with:
+          path: .ccache-host
+          key: ${{ runner.os }}-ccache-host-v2-${{ env.LLVM_TAG }}-${{ hashFiles('scripts/apply_llvm23_cling_patches.py') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-host-v2-${{ env.LLVM_TAG }}-${{ hashFiles('scripts/apply_llvm23_cling_patches.py') }}-
+            ${{ runner.os }}-ccache-host-v2-${{ env.LLVM_TAG }}-
+
+      - name: Cache Android ccache
+        uses: actions/cache@v6
+        with:
+          path: .ccache
+          key: ${{ runner.os }}-ccache-android-v2-${{ env.LLVM_TAG }}-api-${{ inputs.android_api }}-cling-${{ inputs.cling_ref }}-${{ hashFiles('scripts/apply_llvm23_cling_patches.py') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-android-v2-${{ env.LLVM_TAG }}-api-${{ inputs.android_api }}-cling-${{ inputs.cling_ref }}-${{ hashFiles('scripts/apply_llvm23_cling_patches.py') }}-
+            ${{ runner.os }}-ccache-android-v2-${{ env.LLVM_TAG }}-api-${{ inputs.android_api }}-cling-${{ inputs.cling_ref }}-
+            ${{ runner.os }}-ccache-android-v2-${{ env.LLVM_TAG }}-api-${{ inputs.android_api }}-
+
+      - name: Cache Android NDK r30
+        id: ndk-cache
+        uses: actions/cache@v6
+        with:
+          path: android-ndk-r30
+          key: ${{ runner.os }}-android-ndk-${{ env.NDK_VERSION }}-${{ env.NDK_SHA1 }}
+
+      - name: Download and verify Android NDK r30
+        if: steps.ndk-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          wget --quiet --show-progress "${NDK_URL}" -O android-ndk-r30-linux.zip
+          echo "${NDK_SHA1}  android-ndk-r30-linux.zip" | sha1sum --check --strict
+          unzip -q android-ndk-r30-linux.zip
+          rm -f android-ndk-r30-linux.zip
+
+      - name: Verify Android NDK and determine build parallelism
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x "${NDK_HOME}/toolchains/llvm/prebuilt/${NDK_HOST}/bin/clang"
+          test -x "${NDK_HOME}/toolchains/llvm/prebuilt/${NDK_HOST}/bin/llvm-strip"
+          test -x "${NDK_HOME}/toolchains/llvm/prebuilt/${NDK_HOST}/bin/llvm-readelf"
+
+          BUILD_JOBS="$(nproc)"
+          test "${BUILD_JOBS}" -ge 1
+          {
+            echo "BUILD_JOBS=${BUILD_JOBS}"
+            echo "CMAKE_BUILD_PARALLEL_LEVEL=${BUILD_JOBS}"
+          } >> "${GITHUB_ENV}"
+
+          echo "Available CPU workers: ${BUILD_JOBS}"
+          echo "Selected host linker: ${HOST_LINKER:-default}"
+          lscpu || true
+
+      - name: Clone LLVM/Clang and Cling; apply compatibility patches
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git clone --depth 1 --branch "${LLVM_TAG}" https://github.com/llvm/llvm-project.git llvm-project
+
+          if [[ "${CLING_REF}" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+            git init cling
+            git -C cling remote add origin https://github.com/root-project/cling.git
+            git -C cling fetch --depth 1 origin "${CLING_REF}"
+            git -C cling checkout --detach FETCH_HEAD
+          else
+            git clone --depth 1 --branch "${CLING_REF}" https://github.com/root-project/cling.git cling
+          fi
+
+          echo "LLVM commit: $(git -C llvm-project rev-parse HEAD)"
+          echo "Cling commit: $(git -C cling rev-parse HEAD)"
+          test -f scripts/apply_llvm23_cling_patches.py
+          python3 scripts/apply_llvm23_cling_patches.py
+
+      - name: Build host TableGen tools
+        shell: bash
+        env:
+          CCACHE_DIR: ${{ env.HOST_CCACHE_DIR }}
+        run: |
+          set -euo pipefail
+          ccache --max-size="${HOST_CCACHE_MAXSIZE}"
+          ccache --zero-stats
+
+          HOST_LINKER_CMAKE_ARG=""
+          if [[ "${HOST_LINKER:-default}" == "lld" ]]; then
+            HOST_LINKER_CMAKE_ARG="-DLLVM_USE_LINKER=lld"
+          fi
+
+          cmake -S llvm-project/llvm -B "${BUILD_ROOT}/host" -G Ninja \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_ENABLE_PROJECTS=clang \
+            -DLLVM_TARGETS_TO_BUILD=X86 \
+            -DLLVM_INCLUDE_TESTS=OFF \
+            -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_INCLUDE_DOCS=OFF \
+            -DLLVM_ENABLE_ZLIB=ON \
+            -DLLVM_ENABLE_ZSTD=OFF \
+            -DLLVM_ENABLE_LIBXML2=OFF \
+            -DLLVM_ENABLE_TERMINFO=OFF \
+            ${HOST_LINKER_CMAKE_ARG}
+
+          cmake --build "${BUILD_ROOT}/host" \
+            --target llvm-tblgen clang-tblgen \
+            --parallel "${BUILD_JOBS}"
+
+          test -x "${BUILD_ROOT}/host/bin/llvm-tblgen"
+          test -x "${BUILD_ROOT}/host/bin/clang-tblgen"
+          ccache --show-stats
+
+      - name: Cross-build Cling and libclang-cpp for Android ARM64
+        shell: bash
+        env:
+          CCACHE_DIR: ${{ env.CCACHE_DIR }}
+        run: |
+          set -euo pipefail
+          ccache --max-size="${CCACHE_MAXSIZE}"
+          ccache --zero-stats
+
+          TOOLCHAIN_FILE="${NDK_HOME}/build/cmake/android.toolchain.cmake"
+          NATIVE_TOOLS="${BUILD_ROOT}/host/bin"
+          TARGET_RPATH='$ORIGIN/../lib'
+          BUILD_DIR="${BUILD_ROOT}/android-cling"
+
+          cmake -S llvm-project/llvm -B "${BUILD_DIR}" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${TOOLCHAIN_FILE}" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM="android-${ANDROID_API}" \
+            -DANDROID_STL=c++_shared \
+            -DANDROID_ALLOW_UNDEFINED_SYMBOLS=ON \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_INSTALL_PREFIX="${ADDON_PREFIX}" \
+            -DCMAKE_INSTALL_RPATH="${TARGET_RPATH}" \
+            -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=OFF \
+            -DLLVM_ENABLE_PROJECTS=clang \
+            -DLLVM_EXTERNAL_PROJECTS=cling \
+            -DLLVM_EXTERNAL_CLING_SOURCE_DIR="${GITHUB_WORKSPACE}/cling" \
+            -DLLVM_TARGETS_TO_BUILD=AArch64 \
+            -DLLVM_TARGET_ARCH=AArch64 \
+            -DLLVM_HOST_TRIPLE=aarch64-unknown-linux-android \
+            -DLLVM_DEFAULT_TARGET_TRIPLE="aarch64-linux-android${ANDROID_API}" \
+            -DLLVM_NATIVE_TOOL_DIR="${NATIVE_TOOLS}" \
+            -DLLVM_BUILD_LLVM_DYLIB=ON \
+            -DLLVM_LINK_LLVM_DYLIB=ON \
+            -DCLANG_LINK_CLANG_DYLIB=ON \
+            -DLLVM_ENABLE_RTTI=ON \
+            -DLLVM_ENABLE_EH=ON \
+            -DLLVM_ENABLE_ASSERTIONS=OFF \
+            -DLLVM_INCLUDE_TESTS=OFF \
+            -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_INCLUDE_DOCS=OFF \
+            -DCLANG_INCLUDE_TESTS=OFF \
+            -DCLANG_BUILD_EXAMPLES=OFF \
+            -DCLANG_ENABLE_STATIC_ANALYZER=OFF \
+            -DCLING_INCLUDE_TESTS=OFF \
+            -DCLING_BUILD_PLUGINS=OFF \
+            -DLLVM_ENABLE_ZLIB=ON \
+            -DLLVM_ENABLE_ZSTD=OFF \
+            -DLLVM_ENABLE_LIBXML2=OFF \
+            -DLLVM_ENABLE_TERMINFO=OFF \
+            -DLLVM_ENABLE_LIBEDIT=OFF \
+            -DLLVM_ENABLE_FFI=OFF
+
+          cmake --build "${BUILD_DIR}" \
+            --target cling clang-cpp \
+            --parallel "${BUILD_JOBS}"
+
+          ccache --show-stats
+
+      # Selective staging matching the companion artifact setup: only cling, libclang-cpp.so,
+      # libcling*.so, and Cling headers are packaged here.
+      - name: Assemble and strip Cling Addon package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          trap 'rc=$?; echo "::error::Command failed: ${BASH_COMMAND} (exit ${rc})" >&2; exit "$rc"' ERR
+
+          BUILD_DIR="${BUILD_ROOT}/android-cling"
+          LLVM_STRIP="${NDK_HOME}/toolchains/llvm/prebuilt/${NDK_HOST}/bin/llvm-strip"
+          READELF="${NDK_HOME}/toolchains/llvm/prebuilt/${NDK_HOST}/bin/llvm-readelf"
+
+          echo "STAGE: checking build outputs"
+          test -x "${BUILD_DIR}/bin/cling"
+          test -f "${BUILD_DIR}/lib/libclang-cpp.so"
+
+          echo "Built shared libraries in ${BUILD_DIR}/lib:"
+          ls -la "${BUILD_DIR}/lib"
+
+          echo "STAGE: disk and memory before staging"
+          df -h
+          free -h
+
+          echo "STAGE: creating addon directories"
+          mkdir -p "${ADDON_PREFIX}/bin" "${ADDON_PREFIX}/lib" "${ADDON_PREFIX}/include"
+
+          echo "STAGE: copying bin/cling"
+          install -m 0755 "${BUILD_DIR}/bin/cling" "${ADDON_PREFIX}/bin/cling"
+
+          echo "STAGE: copying lib/libclang-cpp.so"
+          install -m 0755 "${BUILD_DIR}/lib/libclang-cpp.so" "${ADDON_PREFIX}/lib/libclang-cpp.so"
+
+          echo "STAGE: copying any libcling*.so"
+          while IFS= read -r -d '' so_file; do
+            echo "INSTALLING SO: ${so_file}"
+            install -m 0755 "${so_file}" "${ADDON_PREFIX}/lib/"
+          done < <(find "${BUILD_DIR}/lib" -maxdepth 1 -name 'libcling*.so' -print0)
+
+          echo "STAGE: copying Cling headers"
+          cp -a "${GITHUB_WORKSPACE}/cling/include/cling" "${ADDON_PREFIX}/include/"
+          if [[ -d "${BUILD_DIR}/tools/cling/include/cling" ]]; then
+            cp -a "${BUILD_DIR}/tools/cling/include/cling/." "${ADDON_PREFIX}/include/cling/"
+          fi
+
+          echo "STAGE: disk and memory before stripping"
+          df -h
+          free -h
+
+          echo "STAGE: stripping bin/cling"
+          "${LLVM_STRIP}" --strip-unneeded "${ADDON_PREFIX}/bin/cling"
+
+          echo "STAGE: stripping shared libraries in ${ADDON_PREFIX}/lib"
+          while IFS= read -r -d '' artifact; do
+            echo "STRIPPING: ${artifact} ($(stat -c%s "${artifact}") bytes)"
+            "${LLVM_STRIP}" --strip-unneeded "${artifact}"
+          done < <(find "${ADDON_PREFIX}/lib" -type f -name '*.so' -print0)
+
+          echo "STAGE: verifying AArch64 ELF headers"
+          for artifact in "${ADDON_PREFIX}/bin/cling" "${ADDON_PREFIX}/lib/libclang-cpp.so" "${ADDON_PREFIX}"/lib/libcling*.so; do
+            [[ -e "${artifact}" ]] || continue
+            echo "VERIFYING ELF: ${artifact}"
+            if ! "${READELF}" -h "${artifact}" | grep -Eq 'Machine:.*AArch64'; then
+              echo "Error: artifact is not an AArch64 ELF file: ${artifact}" >&2
+              exit 1
+            fi
+          done
+
+          echo "STAGE: listing packaged files"
+          find "${ADDON_PREFIX}" -maxdepth 3 -printf '%M %p\n' | sort
+
+
+      - name: Package and publish Cling Addon Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${ANDROID_API:?ANDROID_API is not set}"
+          : "${LLVM_TAG:?LLVM_TAG is not set}"
+          : "${NDK_VERSION:?NDK_VERSION is not set}"
+          : "${CLING_REF:?CLING_REF is not set}"
+          : "${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
+          : "${GITHUB_SHA:?GITHUB_SHA is not set}"
+          : "${GITHUB_RUN_ID:?GITHUB_RUN_ID is not set}"
+          : "${GITHUB_RUN_ATTEMPT:?GITHUB_RUN_ATTEMPT is not set}"
+
+          command -v gh >/dev/null 2>&1 || {
+            echo "Error: gh CLI is not installed or not in PATH." >&2
+            exit 1
+          }
+
+          # Free build space before compressing the staged addon.
+          rm -rf "${BUILD_ROOT}" "${GITHUB_WORKSPACE}/llvm-project" "${GITHUB_WORKSPACE}/cling"
+          cd "${GITHUB_WORKSPACE}"
+
+          AVAIL_MEM_KB="$(awk '/MemAvailable/ {print $2}' /proc/meminfo)"
+          if [[ -z "${AVAIL_MEM_KB}" ]]; then
+            echo "Error: could not read MemAvailable from /proc/meminfo." >&2
+            exit 1
+          fi
+
+          XZ_MEM_LIMIT_MB=$(( AVAIL_MEM_KB * 90 / 100 / 1024 ))
+          if (( XZ_MEM_LIMIT_MB < 256 )); then
+            echo "Error: XZ memory limit (${XZ_MEM_LIMIT_MB} MiB) is below the 256 MiB minimum." >&2
+            exit 1
+          fi
+
+          # Keep asset names unique. This avoids --clobber, which deletes an old
+          # release asset before uploading its replacement.
+          BUILD_ID="${GITHUB_SHA:0:12}-run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          ADDON_ARCHIVE="cling-addon-arm64-llvm-23.1.6-api-${ANDROID_API}-${BUILD_ID}.tar.xz"
+          CHECKSUM_NAME="${ADDON_ARCHIVE}.sha256"
+          ARCHIVE_PATH="${GITHUB_WORKSPACE}/${ADDON_ARCHIVE}"
+          CHECKSUM_PATH="${GITHUB_WORKSPACE}/${CHECKSUM_NAME}"
+          TAG="cling-llvm-23.1.6-api-${ANDROID_API}"
+
+          SOURCE_DATE_EPOCH="$(git -C "${GITHUB_WORKSPACE}" show -s --format=%ct "${GITHUB_SHA}")"
+          echo "Available memory: $(( AVAIL_MEM_KB / 1024 )) MiB"
+          echo "XZ memory limit: ${XZ_MEM_LIMIT_MB} MiB"
+          echo "SOURCE_DATE_EPOCH: ${SOURCE_DATE_EPOCH}"
+
+          XZ_OPT="-9e -T0 --memlimit=${XZ_MEM_LIMIT_MB}MiB" tar \
+            --sort=name \
+            --mtime="@${SOURCE_DATE_EPOCH}" \
+            --owner=0 \
+            --group=0 \
+            --numeric-owner \
+            -cJf "${ARCHIVE_PATH}" \
+            -C "${ADDON_PREFIX}" \
+            bin lib include
+
+          sha256sum "${ARCHIVE_PATH}" > "${CHECKSUM_PATH}"
+          test -s "${ARCHIVE_PATH}"
+          test -s "${CHECKSUM_PATH}"
+          SHA256_VALUE="$(awk '{print $1}' "${CHECKSUM_PATH}")"
+          [[ "${SHA256_VALUE}" =~ ^[0-9a-fA-F]{64}$ ]]
+          sha256sum --check --strict "${CHECKSUM_PATH}"
+
+          ARCHIVE_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${TAG}/${ADDON_ARCHIVE}"
+          CHECKSUM_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${TAG}/${CHECKSUM_NAME}"
+          NOTES_BODY=$(cat <<EOF
+          Automated build of the Android ARM64 Cling addon.
+
+          - **LLVM:** ${LLVM_TAG}
+          - **NDK:** ${NDK_VERSION}
+          - **Android API:** ${ANDROID_API}
+          - **Cling ref:** ${CLING_REF}
+          - **Source commit:** ${GITHUB_SHA}
+          - **Build run:** ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          - **SHA-256:** \`${SHA256_VALUE}\`
+          - **Addon archive:** [${ADDON_ARCHIVE}](${ARCHIVE_URL})
+          - **Checksum:** [${CHECKSUM_NAME}](${CHECKSUM_URL})
+
+          Includes \`bin/cling\`, \`lib/libclang-cpp.so\`, \`lib/libcling*.so\`, and Cling headers. Companion runtime libraries are provided separately.
+          EOF
+          )
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            # Upload new, uniquely named assets first. Existing assets remain available
+            # if either upload or a later metadata update fails.
+            gh release upload "${TAG}" "${ARCHIVE_PATH}" "${CHECKSUM_PATH}" \
+              --repo "${GITHUB_REPOSITORY}"
+
+            # Move the existing release tag only after both new assets are uploaded.
+            gh api --method PATCH \
+              "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" \
+              -f "sha=${GITHUB_SHA}" \
+              -F force=true >/dev/null
+
+            gh release edit "${TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Android ARM64 Cling Addon (API ${ANDROID_API})" \
+              --notes "${NOTES_BODY}"
+          else
+            # Remove only an orphaned tag (there is no Release to preserve).
+            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}"
+            fi
+
+            gh release create "${TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              "${ARCHIVE_PATH}" \
+              "${CHECKSUM_PATH}" \
+              --title "Android ARM64 Cling Addon (API ${ANDROID_API})" \
+              --notes "${NOTES_BODY}"
+          fi
